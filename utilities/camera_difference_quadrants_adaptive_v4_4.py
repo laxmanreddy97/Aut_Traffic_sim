@@ -1,0 +1,1648 @@
+#!/usr/bin/env python3
+"""Four-approach traffic occupancy using per-road temporal-median references.
+
+Raspberry Pi 5 + Picamera2 + OpenCV.
+
+Key changes from the full-frame adaptive-reference version:
+- One compact background model per calibrated road ROI.
+- No signal-state-specific references; assumes reduced LED illumination.
+- Automatic periodic ROI sample collection and background reconstruction.
+- A road-specific trigger refreshes only one road after 30s of stable occupancy.
+- Press B to start/stop a manual refresh early.
+- Candidate references are foreground-filtered and validated before activation.
+- A 30-second occupancy-stability trigger refreshes only the affected road ROI.
+- Periodic/manual and emergency illumination refreshes still update all four roads
+  and the master reference together.
+- Per-road crop comparisons and vectorized component filtering.
+- Video recording is disabled by default to protect FPS.
+
+This estimates changed image area inside each road polygon; it does not
+count vehicles or measure calibrated physical density.
+"""
+
+import csv
+import hashlib
+import json
+import os
+import queue
+import shutil
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+import cv2
+import numpy as np
+from picamera2 import Picamera2
+
+from densitycontrol import TrafficSignalController, ROADS
+from esp32_sender import send_signal_state_to_esp32
+
+# ---------------- CAMERA / PROCESSING ----------------
+WIDTH = 640
+HEIGHT = 480
+CAMERA_FORMAT = "RGB888"
+BLUR_SIZE = 5
+DIFF_THRESHOLD = 38
+MIN_CHANGED_AREA = 35
+MORPH_KERNEL_SIZE = 3
+
+# The MAD map raises the local threshold slightly where the training sequence
+# showed camera noise / transient variation. This is capped to avoid hiding cars.
+MAD_THRESHOLD_GAIN = 0.45
+MAD_THRESHOLD_MAX = 12
+
+# ---------------- PERFORMANCE ----------------
+DISPLAY_FPS = 15.0
+LOG_INTERVAL = 30
+MASK_SAVE_INTERVAL = 60
+# Periodic self-correction. The camera keeps the current references active while
+# collecting a short rolling window in RAM and reconstructing candidates in a
+# background worker.
+AUTO_REFRESH_ENABLED = os.environ.get("AUTO_REFRESH_ENABLED", "1") == "1"
+AUTO_REFRESH_INTERVAL_SECONDS = float(os.environ.get("AUTO_REFRESH_INTERVAL_SECONDS", "600"))
+AUTO_REFRESH_INITIAL_DELAY_SECONDS = float(os.environ.get("AUTO_REFRESH_INITIAL_DELAY_SECONDS", "300"))
+AUTO_REFRESH_RETRY_SECONDS = 120.0
+REFRESH_SAMPLE_INTERVAL_SECONDS = 1.5
+REFRESH_SAMPLE_COUNT = 40                 # 40 samples x 1.5s = about 60 seconds
+REFRESH_MIN_SAMPLES = 8                   # allow manual early stop after 12 seconds
+REFRESH_MIN_VALID_OBSERVATIONS = 5        # per pixel, to update a reference pixel
+REFRESH_STABILITY_THRESHOLD = 16          # difference after global offset correction
+REFRESH_MAX_BRIGHTNESS_SHIFT = 40         # robust per-ROI offset clamp
+REFRESH_MIN_COVERAGE_PERCENT = 30.0       # minimum ROI pixels observed often enough
+REFRESH_MAX_P90_MAD = 55.0                # reject severely unstable candidate models
+BRIGHTNESS_COMPENSATION_LIMIT = 25        # runtime per-ROI compensation
+
+# Road-specific refresh trigger: when one road's occupancy remains within this
+# tolerance for the configured duration, refresh ONLY that road's reference.
+# Values are percentage points of ROI occupancy, not relative percentages.
+ROAD_DENSITY_STABLE_SECONDS = 30.0
+ROAD_DENSITY_CHANGE_EPSILON_PP = 0.75
+ROAD_STABILITY_REFRESH_COOLDOWN_SECONDS = 300.0
+
+# Full-frame master reference monitors ONLY pixels outside the four road ROIs.
+# It is not used for occupancy; it is an illumination-change sentinel.
+MASTER_BOOTSTRAP_FRAMES = 20
+MASTER_MAX_PIXEL_MAD = 32
+MASTER_MIN_SENTINEL_COVERAGE_PERCENT = 50.0
+SENTINEL_PIXEL_CHANGE_THRESHOLD = 14
+SENTINEL_GLOBAL_SHIFT_THRESHOLD = 8.0
+SENTINEL_SPATIAL_CHANGE_RATIO = 0.18
+SENTINEL_TILE_CHANGE_RATIO = 0.25
+SENTINEL_GLOBAL_TILE_RATIO = 0.55
+SENTINEL_PERSISTENCE_SECONDS = 1.2
+SENTINEL_EVALUATION_INTERVAL_SECONDS = 0.5  # check twice per second to limit Pi CPU load
+SENTINEL_COOLDOWN_SECONDS = 180.0
+SENTINEL_GRID_ROWS = 8
+SENTINEL_GRID_COLS = 8
+
+# Video encoding can be expensive on the Pi. Enable only when needed:
+# ENABLE_VIDEO_RECORDING=1 python3 camera_difference_quadrants_adaptive.py
+ENABLE_VIDEO_RECORDING = os.environ.get("ENABLE_VIDEO_RECORDING", "0") == "1"
+
+# ---------------- PATHS ----------------
+WINDOW_NAME = "Raspberry Pi - ROI Traffic Occupancy"
+# Keep all references tied to this script, not the shell's current directory.
+# This prevents baking in one output_difference folder and loading from another
+# when the script is launched via an absolute path, service, desktop shortcut, etc.
+SCRIPT_DIR = Path(__file__).resolve().parent
+OUTPUT_DIR = SCRIPT_DIR / "output_difference"
+REFERENCE_PATH = OUTPUT_DIR / "empty_reference.png"  # legacy bootstrap only
+CONFIG_PATH = OUTPUT_DIR / "camera_config.json"
+ROAD_REFERENCES_DIR = OUTPUT_DIR / "road_references"
+LEGACY_REFERENCES_DIR = OUTPUT_DIR / "references"
+SAMPLE_ROOT = OUTPUT_DIR / "reference_samples"
+LOG_PATH = OUTPUT_DIR / "occupancy_log.csv"
+VIDEO_PATH = OUTPUT_DIR / "annotated_difference_roi.mp4"
+MASK_PATH = OUTPUT_DIR / "latest_difference_mask.png"
+MASTER_REFERENCE_PATH = OUTPUT_DIR / "master_reference.npz"
+
+ROAD_NAMES = ("approach_1", "approach_2", "approach_3", "approach_4")
+LABEL_POSITIONS = {
+    "approach_1": (10, 150),
+    "approach_2": (WIDTH - 190, 150),
+    "approach_3": (WIDTH - 190, HEIGHT - 20),
+    "approach_4": (10, HEIGHT - 20),
+}
+
+
+def camera_frame(camera):
+    """Capture and normalize a frame to HxWx3 for OpenCV."""
+    frame = camera.capture_array()
+    if frame is None:
+        raise RuntimeError("Camera returned an empty frame")
+    if frame.ndim == 2:
+        frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
+    elif frame.ndim == 3 and frame.shape[2] == 4:
+        frame = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
+    elif frame.ndim != 3 or frame.shape[2] != 3:
+        raise RuntimeError(f"Unexpected camera frame shape: {frame.shape}")
+    if frame.shape[:2] != (HEIGHT, WIDTH):
+        frame = cv2.resize(frame, (WIDTH, HEIGHT))
+    # Preserve the same established OpenCV convention as the existing Pi script.
+    return np.ascontiguousarray(frame)
+
+
+def preprocess(frame):
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    return cv2.GaussianBlur(gray, (BLUR_SIZE, BLUR_SIZE), 0)
+
+
+def load_road_polygons(config_path=CONFIG_PATH):
+    if not config_path.exists():
+        raise FileNotFoundError(
+            f"Road calibration file not found: {config_path.resolve()}. "
+            "Run calibrate_roads_clean.py and save all four approaches first."
+        )
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Cannot read {config_path}: {exc}") from exc
+
+    roads_data = data.get("roads") if isinstance(data, dict) else None
+    if not isinstance(roads_data, dict):
+        raise ValueError("camera_config.json must contain a top-level 'roads' object")
+
+    polygons = {}
+    for name in ROAD_NAMES:
+        points = roads_data.get(name)
+        if not isinstance(points, list) or len(points) < 3:
+            raise ValueError(f"Missing or invalid polygon for {name}")
+        polygon = np.asarray(points, dtype=np.int32)
+        if polygon.ndim != 2 or polygon.shape[1] != 2 or len(polygon) < 3:
+            raise ValueError(f"Invalid polygon shape for {name}: {polygon.shape}")
+        if ((polygon[:, 0] < 0).any() or (polygon[:, 0] >= WIDTH).any()
+                or (polygon[:, 1] < 0).any() or (polygon[:, 1] >= HEIGHT).any()):
+            raise ValueError(f"Polygon {name} has coordinates outside {WIDTH}x{HEIGHT}")
+        polygons[name] = polygon
+    print(f"Loaded road polygons from {config_path.resolve()}")
+    return polygons
+
+
+def create_roi_geometry(road_polygons):
+    """Precompute each road's tight bounding box and local binary mask."""
+    geometry = {}
+    for name, polygon in road_polygons.items():
+        full_mask = np.zeros((HEIGHT, WIDTH), dtype=np.uint8)
+        cv2.fillPoly(full_mask, [polygon], 255)
+        x, y, w, h = cv2.boundingRect(polygon)
+        local_mask = full_mask[y:y + h, x:x + w].copy()
+        area = int(cv2.countNonZero(local_mask))
+        if area < 100:
+            raise ValueError(f"Road mask {name} is unexpectedly small ({area} pixels)")
+        geometry[name] = {
+            "bbox": (int(x), int(y), int(w), int(h)),
+            "mask": local_mask,
+            "area": area,
+            "polygon": polygon,
+        }
+    return geometry
+
+
+def load_road_references(roi_geometry):
+    """Load compact NPZ references, or derive temporary ROIs from legacy image."""
+    refs = {}
+    missing = []
+    for name in ROAD_NAMES:
+        path = ROAD_REFERENCES_DIR / f"{name}.npz"
+        if not path.exists():
+            missing.append(name)
+            continue
+        try:
+            with np.load(path, allow_pickle=False) as data:
+                reference = data["reference"].astype(np.uint8)
+                mad = data["mad"].astype(np.uint8)
+                bbox = tuple(int(v) for v in data["bbox"].tolist())
+                sample_count = int(data["sample_count"].item())
+            expected_bbox = roi_geometry[name]["bbox"]
+            if bbox != expected_bbox:
+                print(f"WARNING: {name} reference bbox {bbox} != current ROI {expected_bbox}; ignoring it")
+                missing.append(name)
+                continue
+            expected_shape = roi_geometry[name]["mask"].shape
+            if reference.shape != expected_shape or mad.shape != expected_shape:
+                print(f"WARNING: Invalid reference shape for {name}; ignoring it")
+                missing.append(name)
+                continue
+            refs[name] = {
+                "reference": reference,
+                "mad": mad,
+                "sample_count": sample_count,
+                "source": "temporal_roi",
+            }
+        except (OSError, ValueError, KeyError) as exc:
+            print(f"WARNING: Could not load {path}: {exc}")
+            missing.append(name)
+
+    # Bootstrap path: the previous single empty_reference.png remains usable
+    # while collecting the first ROI sample session. It is no longer compared
+    # across the entire frame or selected from a multi-reference bank.
+    legacy = None
+    legacy_path = None
+    if REFERENCE_PATH.exists():
+        legacy_path = REFERENCE_PATH
+    elif (LEGACY_REFERENCES_DIR / "reference_all_red.png").exists():
+        # A previous LED-baking session may have an all-red full-frame reference.
+        legacy_path = LEGACY_REFERENCES_DIR / "reference_all_red.png"
+
+    if missing and legacy_path is not None:
+        legacy = cv2.imread(str(legacy_path), cv2.IMREAD_GRAYSCALE)
+        if legacy is not None and legacy.shape == (HEIGHT, WIDTH):
+            # Legacy references were already blurred when they were captured.
+            for name in missing:
+                x, y, w, h = roi_geometry[name]["bbox"]
+                crop = legacy[y:y + h, x:x + w].copy()
+                refs[name] = {
+                    "reference": crop,
+                    "mad": np.zeros_like(crop, dtype=np.uint8),
+                    "sample_count": 0,
+                    "source": "legacy_empty_reference",
+                }
+            print(f"Using {legacy_path.name} as a temporary ROI bootstrap.")
+            missing = []
+
+    if missing:
+        print("Missing ROI references for: " + ", ".join(missing))
+        print("The main camera loop will automatically collect and reconstruct them.")
+        print("Press B in the camera window to start or stop a manual refresh.")
+
+    if refs:
+        for name in ROAD_NAMES:
+            if name in refs:
+                print(f"  {name}: {refs[name]['source']}, samples={refs[name]['sample_count']}")
+    return refs
+
+
+def vectorized_component_filter(mask, min_area):
+    """Morphology + connected-component filtering without a Python loop per component."""
+    kernel = np.ones((MORPH_KERNEL_SIZE, MORPH_KERNEL_SIZE), dtype=np.uint8)
+    cleaned = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+    cleaned = cv2.morphologyEx(cleaned, cv2.MORPH_CLOSE, kernel)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(cleaned, connectivity=8)
+    keep = np.zeros(count, dtype=np.uint8)
+    if count > 1:
+        keep[1:] = (stats[1:, cv2.CC_STAT_AREA] >= min_area).astype(np.uint8) * 255
+    return keep[labels]
+
+
+def process_road_rois(gray, roi_geometry, references):
+    """Compare per-road crops, with robust small global brightness compensation."""
+    full_diff = np.zeros((HEIGHT, WIDTH), dtype=np.uint8)
+    results = {}
+
+    for name in ROAD_NAMES:
+        if name not in references:
+            continue
+
+        item = roi_geometry[name]
+        x, y, w, h = item["bbox"]
+        roi_mask = item["mask"] > 0
+        ref_item = references[name]
+
+        current_roi = gray[y:y + h, x:x + w]
+        reference = ref_item["reference"]
+        mad = ref_item["mad"]
+
+        # Estimate a robust ROI-wide exposure/illumination offset. The median
+        # has a 50% breakdown point, so a minority of vehicle pixels should not
+        # dominate the estimate. Clamp it to avoid treating a large scene change
+        # as mere brightness drift.
+        delta = current_roi.astype(np.int16) - reference.astype(np.int16)
+        valid_delta = delta[roi_mask]
+        offset = float(np.median(valid_delta)) if valid_delta.size else 0.0
+        offset = float(np.clip(
+            offset,
+            -BRIGHTNESS_COMPENSATION_LIMIT,
+            BRIGHTNESS_COMPENSATION_LIMIT,
+        ))
+
+        adjusted = np.clip(
+            current_roi.astype(np.int16) - int(round(offset)),
+            0,
+            255,
+        ).astype(np.uint8)
+
+        difference = cv2.absdiff(adjusted, reference)
+        threshold_map = DIFF_THRESHOLD + np.minimum(
+            mad.astype(np.float32) * MAD_THRESHOLD_GAIN,
+            MAD_THRESHOLD_MAX,
+        )
+        raw = (
+            (difference.astype(np.float32) > threshold_map)
+            & roi_mask
+        ).astype(np.uint8) * 255
+        cleaned = vectorized_component_filter(raw, MIN_CHANGED_AREA)
+        cleaned[~roi_mask] = 0
+
+        changed_pixels = int(cv2.countNonZero(cleaned))
+        total_pixels = item["area"]
+        occupancy = 100.0 * changed_pixels / total_pixels if total_pixels else 0.0
+
+        full_diff[y:y + h, x:x + w] = cv2.bitwise_or(
+            full_diff[y:y + h, x:x + w], cleaned
+        )
+        results[name] = {
+            "changed_pixels": changed_pixels,
+            "total_pixels": total_pixels,
+            "occupancy_percent": occupancy,
+            "reference_source": ref_item["source"],
+            "brightness_offset": offset,
+        }
+
+    return results, full_diff
+
+
+class MasterIlluminationSentinel:
+    """Full-frame master reference used to detect broad lighting changes.
+
+    Only pixels outside the four road polygons are evaluated. The full-frame
+    reference is retained on disk for diagnostics/continuity, but it is never
+    used to calculate road occupancy.
+    """
+
+    def __init__(self, roi_geometry):
+        road_union = np.zeros((HEIGHT, WIDTH), dtype=np.uint8)
+        for item in roi_geometry.values():
+            x, y, w, h = item["bbox"]
+            road_union[y:y + h, x:x + w] = cv2.bitwise_or(
+                road_union[y:y + h, x:x + w], item["mask"]
+            )
+        self.sentinel_mask = cv2.bitwise_not(road_union)
+        self.mask_bool = self.sentinel_mask > 0
+        self.pixel_count = int(np.count_nonzero(self.mask_bool))
+        if self.pixel_count < 5000:
+            raise RuntimeError(
+                f"Too few unmasked pixels for illumination monitoring ({self.pixel_count}). "
+                "Check the road polygons."
+            )
+        self.reference = None
+        self.candidate_since = None
+        self.pending = False
+        self.awaiting_reference_update = False
+        self.last_evaluation_time = 0.0
+        self.last_trigger_time = 0.0
+        self.last_metrics = {
+            "median_shift": 0.0,
+            "changed_ratio": 0.0,
+            "changed_tile_ratio": 0.0,
+            "global_tile_ratio": 0.0,
+            "status": "master reference not initialized",
+        }
+
+    def _save(self, reference, sample_count, mad=None, coverage=100.0):
+        temp_path = MASTER_REFERENCE_PATH.with_name(".master_reference.tmp.npz")
+        np.savez_compressed(
+            temp_path,
+            reference=reference.astype(np.uint8),
+            sentinel_mask=self.sentinel_mask.astype(np.uint8),
+            sample_count=np.asarray(sample_count, dtype=np.int32),
+            updated_at=np.asarray(datetime.now().isoformat(timespec="seconds")),
+            mad=(np.zeros_like(reference, dtype=np.uint8) if mad is None else mad.astype(np.uint8)),
+            sentinel_coverage_percent=np.asarray(coverage, dtype=np.float32),
+        )
+        os.replace(temp_path, MASTER_REFERENCE_PATH)
+
+    def initialize(self, camera):
+        """Load the master reference or bootstrap it from a short startup median."""
+        if MASTER_REFERENCE_PATH.exists():
+            try:
+                with np.load(MASTER_REFERENCE_PATH, allow_pickle=False) as data:
+                    reference = data["reference"].astype(np.uint8)
+                if reference.shape == (HEIGHT, WIDTH):
+                    self.reference = reference
+                    self.last_metrics["status"] = "master reference loaded"
+                    print(
+                        f"[LIGHT] Loaded master illumination reference: "
+                        f"{MASTER_REFERENCE_PATH.resolve()}"
+                    )
+                    return
+                print("[LIGHT] Existing master reference has the wrong shape; rebuilding it.")
+            except (OSError, ValueError, KeyError) as exc:
+                print(f"[LIGHT] Could not load master reference ({exc}); rebuilding it.")
+
+        print(
+            f"[LIGHT] Capturing {MASTER_BOOTSTRAP_FRAMES} startup frames "
+            "to initialize the unmasked master reference..."
+        )
+        frames = []
+        for index in range(MASTER_BOOTSTRAP_FRAMES):
+            frames.append(preprocess(camera_frame(camera)))
+            if (index + 1) % 5 == 0:
+                print(f"[LIGHT] Master bootstrap {index + 1}/{MASTER_BOOTSTRAP_FRAMES}")
+            time.sleep(0.025)
+        stack = np.stack(frames, axis=0)
+        reference = np.median(stack, axis=0).astype(np.uint8)
+        mad = np.median(
+            np.abs(stack.astype(np.int16) - reference.astype(np.int16)[None, :, :]),
+            axis=0,
+        ).astype(np.uint8)
+        self.reference = reference
+        self._save(reference, len(frames), mad=mad)
+        self.last_metrics["status"] = "master reference initialized"
+        print(f"[LIGHT] Saved master reference: {MASTER_REFERENCE_PATH.resolve()}")
+
+    def evaluate(self, gray):
+        """Return metrics and latch a persistent broad illumination-change event."""
+        if self.reference is None:
+            return self.last_metrics
+
+        now = time.monotonic()
+        if now - self.last_evaluation_time < SENTINEL_EVALUATION_INTERVAL_SECONDS:
+            return self.last_metrics
+        self.last_evaluation_time = now
+
+        current = np.asarray(gray, dtype=np.uint8)
+        if current.shape != (HEIGHT, WIDTH):
+            raise ValueError(f"Master sentinel expected {(HEIGHT, WIDTH)}, got {current.shape}")
+
+        delta_full = current.astype(np.int16) - self.reference.astype(np.int16)
+        delta = delta_full[self.mask_bool]
+        if delta.size == 0:
+            return self.last_metrics
+
+        median_shift = float(np.median(delta))
+        abs_change = np.abs(delta.astype(np.float32))
+        residual = np.abs(delta.astype(np.float32) - median_shift)
+        changed_ratio = float(np.mean(residual >= SENTINEL_PIXEL_CHANGE_THRESHOLD))
+        median_abs_change = float(np.median(abs_change))
+
+        # Tile voting helps distinguish broad illumination changes from a person
+        # or object moving through only one small part of the unmasked scene.
+        changed_tiles = 0
+        global_tiles = 0
+        eligible_tiles = 0
+        for row in range(SENTINEL_GRID_ROWS):
+            y0 = row * HEIGHT // SENTINEL_GRID_ROWS
+            y1 = (row + 1) * HEIGHT // SENTINEL_GRID_ROWS
+            for col in range(SENTINEL_GRID_COLS):
+                x0 = col * WIDTH // SENTINEL_GRID_COLS
+                x1 = (col + 1) * WIDTH // SENTINEL_GRID_COLS
+                tile_mask = self.mask_bool[y0:y1, x0:x1]
+                if int(np.count_nonzero(tile_mask)) < 25:
+                    continue
+                tile_delta = delta_full[y0:y1, x0:x1][tile_mask].astype(np.float32)
+                eligible_tiles += 1
+                tile_residual = np.abs(tile_delta - median_shift)
+                if float(np.median(tile_residual)) >= SENTINEL_PIXEL_CHANGE_THRESHOLD:
+                    changed_tiles += 1
+                if float(np.median(np.abs(tile_delta))) >= SENTINEL_GLOBAL_SHIFT_THRESHOLD:
+                    global_tiles += 1
+
+        changed_tile_ratio = changed_tiles / eligible_tiles if eligible_tiles else 0.0
+        global_tile_ratio = global_tiles / eligible_tiles if eligible_tiles else 0.0
+
+        # Case A: mostly uniform brightness/exposure shift across the sentinel.
+        global_shift_event = (
+            abs(median_shift) >= SENTINEL_GLOBAL_SHIFT_THRESHOLD
+            and global_tile_ratio >= SENTINEL_GLOBAL_TILE_RATIO
+        )
+        # Case B: a broad but spatially non-uniform change, such as a large shadow
+        # or room-light change affecting a substantial part of the surrounding scene.
+        spatial_change_event = (
+            changed_ratio >= SENTINEL_SPATIAL_CHANGE_RATIO
+            and changed_tile_ratio >= SENTINEL_TILE_CHANGE_RATIO
+        )
+        candidate = global_shift_event or spatial_change_event
+
+        if candidate:
+            if self.candidate_since is None:
+                self.candidate_since = now
+            elif (
+                not self.awaiting_reference_update
+                and now - self.candidate_since >= SENTINEL_PERSISTENCE_SECONDS
+                and now - self.last_trigger_time >= SENTINEL_COOLDOWN_SECONDS
+            ):
+                self.pending = True
+        else:
+            self.candidate_since = None
+
+        self.last_metrics = {
+            "median_shift": median_shift,
+            "changed_ratio": changed_ratio,
+            "changed_tile_ratio": changed_tile_ratio,
+            "global_tile_ratio": global_tile_ratio,
+            "median_abs_change": median_abs_change,
+            "candidate": candidate,
+            "pending": self.pending,
+            "status": (
+                "EMERGENCY LIGHTING CHANGE DETECTED"
+                if self.pending else
+                "illumination change candidate" if candidate else
+                "lighting stable"
+            ),
+        }
+        return self.last_metrics
+
+    def mark_triggered(self):
+        self.pending = False
+        self.awaiting_reference_update = True
+        self.candidate_since = None
+        self.last_trigger_time = time.monotonic()
+        self.last_metrics["pending"] = False
+        self.last_metrics["status"] = "emergency background refresh started"
+
+    def install_reference(self, reference):
+        self.reference = reference.astype(np.uint8, copy=True)
+        self.candidate_since = None
+        self.last_evaluation_time = 0.0
+        self.pending = False
+        self.awaiting_reference_update = False
+        self.last_metrics["pending"] = False
+        self.last_metrics["status"] = "master reference refreshed"
+
+    def refresh_failed(self):
+        # Keep the old master active, but do not repeatedly restart the same
+        # failed refresh. The persistence timer can detect a later sustained change.
+        self.awaiting_reference_update = False
+        self.pending = False
+        self.candidate_since = None
+        self.last_evaluation_time = 0.0
+        self.last_trigger_time = time.monotonic()
+        self.last_metrics["pending"] = False
+        self.last_metrics["status"] = "refresh rejected; old master retained"
+
+
+class RoadDensityStabilityMonitor:
+    """Detect stable occupancy, but do not re-bake the same stable state repeatedly.
+
+    A successful refresh latches that road until occupancy changes by at least
+    ROAD_DENSITY_CHANGE_EPSILON_PP. Failed refreshes may retry after the normal
+    cooldown. This makes the 30-second rule an event trigger, not a periodic loop.
+    """
+
+    def __init__(self, road_names):
+        self.road_names = tuple(road_names)
+        self.anchor_density = {name: None for name in self.road_names}
+        self.last_change_time = {name: time.monotonic() for name in self.road_names}
+        self.last_refresh_time = {name: float("-inf") for name in self.road_names}
+        self.refreshed_since_change = {name: False for name in self.road_names}
+        self.refresh_in_progress = set()
+
+    def observe(self, densities, blocked_roads=()):
+        """Return one road after 30s stable, once per meaningful density level."""
+        now = time.monotonic()
+        blocked = set(blocked_roads)
+        eligible = []
+
+        for road in self.road_names:
+            if road not in densities:
+                continue
+
+            value = float(densities[road])
+            anchor = self.anchor_density[road]
+
+            if anchor is None:
+                self.anchor_density[road] = value
+                self.last_change_time[road] = now
+                continue
+
+            if abs(value - anchor) >= ROAD_DENSITY_CHANGE_EPSILON_PP:
+                self.anchor_density[road] = value
+                self.last_change_time[road] = now
+                # A real occupancy change re-arms the one-shot trigger.
+                self.refreshed_since_change[road] = False
+                continue
+
+            stable_for = now - self.last_change_time[road]
+            since_refresh = now - self.last_refresh_time[road]
+
+            if (
+                road not in blocked
+                and road not in self.refresh_in_progress
+                and not self.refreshed_since_change[road]
+                and stable_for >= ROAD_DENSITY_STABLE_SECONDS
+                and since_refresh >= ROAD_STABILITY_REFRESH_COOLDOWN_SECONDS
+            ):
+                eligible.append((stable_for, road, value))
+
+        if not eligible:
+            return None
+
+        eligible.sort(key=lambda item: (-item[0], self.road_names.index(item[1])))
+        return eligible[0][1]
+
+    def mark_refresh_started(self, road, current_density=None):
+        now = time.monotonic()
+        self.refresh_in_progress.add(road)
+        self.last_refresh_time[road] = now
+        self.last_change_time[road] = now
+        if current_density is not None:
+            self.anchor_density[road] = float(current_density)
+
+    def mark_refresh_completed(self, road, current_density=None):
+        """Latch after successful installation until occupancy meaningfully changes."""
+        now = time.monotonic()
+        self.refresh_in_progress.discard(road)
+        self.last_refresh_time[road] = now
+        self.last_change_time[road] = now
+        self.refreshed_since_change[road] = True
+        if current_density is not None:
+            self.anchor_density[road] = float(current_density)
+
+    def mark_refresh_failed(self, road, current_density=None):
+        """Allow a failed bake to retry after cooldown without hot-looping."""
+        now = time.monotonic()
+        self.refresh_in_progress.discard(road)
+        self.last_refresh_time[road] = now
+        self.last_change_time[road] = now
+        if current_density is not None:
+            self.anchor_density[road] = float(current_density)
+
+
+class RollingBackgroundRefresher:
+    """Rebuild all roads periodically, or just one road after density stagnates.
+
+    The current references remain active during collection/reconstruction. For
+    a road-specific refresh, only that road is sampled, reconstructed, validated
+    and replaced. The master full-frame illumination reference is left untouched.
+    """
+
+    def __init__(self, roi_geometry, master_sentinel=None):
+        self.roi_geometry = roi_geometry
+        self.master_sentinel = master_sentinel
+        self.active = False
+        self.busy = False
+        self.reason = ""
+        self.status = "Auto refresh scheduled"
+        self.sample_count = 0
+        self.last_sample_time = 0.0
+        self.samples = {}
+        self.valid_masks = {}
+        self.base_references = {}
+        self.master_samples = []
+        self.base_master_reference = None
+        self.roads_to_refresh = tuple(ROAD_NAMES)
+        self.update_master = True
+        self.last_completed_roads = []
+        self.last_failed_roads = []
+        self.result_queue = queue.Queue(maxsize=1)
+        self.worker = None
+        self.next_auto_refresh = time.monotonic() + AUTO_REFRESH_INITIAL_DELAY_SECONDS
+        self.last_refresh_time = None
+
+    @staticmethod
+    def _copy_references(references, roads=None):
+        selected = tuple(references) if roads is None else tuple(roads)
+        copied = {}
+        for name in selected:
+            item = references.get(name)
+            if item is None:
+                continue
+            copied[name] = {
+                "reference": item["reference"].copy(),
+                "mad": item["mad"].copy(),
+                "sample_count": int(item.get("sample_count", 0)),
+                "source": item.get("source", "unknown"),
+            }
+        return copied
+
+    def start(
+        self,
+        references,
+        reason="manual",
+        restart=False,
+        roads_to_refresh=None,
+        update_master=None,
+    ):
+        if self.busy:
+            return False
+        if self.active and not restart:
+            return False
+        if self.active and restart:
+            print(
+                "[BG] Discarding the in-progress sample window and restarting "
+                "for emergency illumination change."
+            )
+
+        selected_roads = tuple(
+            ROAD_NAMES if roads_to_refresh is None else roads_to_refresh
+        )
+        if not selected_roads or any(name not in ROAD_NAMES for name in selected_roads):
+            raise ValueError(f"Invalid road refresh selection: {selected_roads}")
+
+        self.roads_to_refresh = selected_roads
+        self.update_master = (
+            set(selected_roads) == set(ROAD_NAMES)
+            if update_master is None else bool(update_master)
+        )
+        if self.update_master and set(selected_roads) != set(ROAD_NAMES):
+            raise ValueError("Master reference can only be updated during a full four-road refresh")
+
+        self.base_references = self._copy_references(
+            references,
+            selected_roads,
+        )
+        self.base_master_reference = (
+            self.master_sentinel.reference.copy()
+            if self.update_master
+            and self.master_sentinel is not None
+            and self.master_sentinel.reference is not None
+            else None
+        )
+        self.master_samples = []
+        self.samples = {name: [] for name in selected_roads}
+        self.valid_masks = {name: [] for name in selected_roads}
+        self.sample_count = 0
+        self.last_sample_time = 0.0
+        self.reason = reason
+        self.active = True
+        road_label = ", ".join(selected_roads)
+        self.status = f"BG refresh collecting: {road_label}"
+        print(
+            f"[BG] Started {reason} refresh for {road_label}. "
+            f"Target: {REFRESH_SAMPLE_COUNT} samples, "
+            f"one every {REFRESH_SAMPLE_INTERVAL_SECONDS:.1f}s."
+        )
+        if not self.update_master:
+            print("[BG] Road-only refresh: master reference and other roads will not be changed.")
+        return True
+
+    def _capture_one(self, gray):
+        if self.update_master:
+            self.master_samples.append(gray.copy())
+
+        for name in self.roads_to_refresh:
+            item = self.roi_geometry[name]
+            x, y, w, h = item["bbox"]
+            mask = item["mask"] > 0
+            current = gray[y:y + h, x:x + w].copy()
+
+            base = self.base_references.get(name)
+            if base is None:
+                valid = mask.copy()
+            else:
+                reference = base["reference"]
+                delta = current.astype(np.int16) - reference.astype(np.int16)
+                road_delta = delta[mask]
+                offset = float(np.median(road_delta)) if road_delta.size else 0.0
+                offset = float(np.clip(
+                    offset,
+                    -REFRESH_MAX_BRIGHTNESS_SHIFT,
+                    REFRESH_MAX_BRIGHTNESS_SHIFT,
+                ))
+                residual = np.abs(delta.astype(np.float32) - offset)
+                # A vehicle that remains stopped and differs from the old
+                # background stays invalid; its pixels retain their old values.
+                valid = (residual <= REFRESH_STABILITY_THRESHOLD) & mask
+
+            self.samples[name].append(current)
+            self.valid_masks[name].append(valid.astype(np.uint8))
+
+        self.sample_count += 1
+        target = ",".join(self.roads_to_refresh)
+        self.status = f"BG {target}: {self.sample_count}/{REFRESH_SAMPLE_COUNT} samples"
+
+    def maybe_capture(self, gray):
+        if not self.active:
+            return
+        now = time.monotonic()
+        if now - self.last_sample_time < REFRESH_SAMPLE_INTERVAL_SECONDS:
+            return
+        self.last_sample_time = now
+        self._capture_one(gray)
+        if self.sample_count >= REFRESH_SAMPLE_COUNT:
+            self._finish_collection()
+
+    def stop_early(self):
+        if not self.active:
+            return
+        if self.sample_count < REFRESH_MIN_SAMPLES:
+            print(
+                f"[BG] Refresh cancelled: only {self.sample_count} samples; "
+                f"need at least {REFRESH_MIN_SAMPLES}."
+            )
+            self.active = False
+            self.samples.clear()
+            self.valid_masks.clear()
+            self.master_samples.clear()
+            self.status = "BG refresh cancelled (too few samples)"
+            self.next_auto_refresh = time.monotonic() + AUTO_REFRESH_RETRY_SECONDS
+            return
+        self._finish_collection()
+
+    def _finish_collection(self):
+        self.active = False
+        selected_roads = self.roads_to_refresh
+        snapshots = {
+            name: (
+                np.stack(self.samples[name], axis=0),
+                np.stack(self.valid_masks[name], axis=0).astype(bool),
+            )
+            for name in selected_roads
+        }
+        base = self.base_references
+        master_frames = (
+            np.stack(self.master_samples, axis=0)
+            if self.update_master and self.master_samples
+            else None
+        )
+        base_master = self.base_master_reference
+        sentinel_mask = (
+            self.master_sentinel.sentinel_mask.copy()
+            if self.update_master and self.master_sentinel is not None
+            else None
+        )
+        sample_count = self.sample_count
+        reason = self.reason
+        update_master = self.update_master
+        self.samples = {}
+        self.valid_masks = {}
+        self.master_samples = []
+        self.busy = True
+        self.status = f"BG reconstructing: {', '.join(selected_roads)}"
+
+        self.worker = threading.Thread(
+            target=self._reconstruct_and_commit,
+            args=(
+                snapshots, base, master_frames, base_master, sentinel_mask,
+                sample_count, reason, selected_roads, update_master,
+            ),
+            daemon=True,
+            name="ROI-Background-Reconstruction",
+        )
+        self.worker.start()
+        print(
+            f"[BG] Collected {sample_count} sample sets for "
+            f"{', '.join(selected_roads)}; reconstructing in background."
+        )
+
+    @staticmethod
+    def _masked_median_and_mad(frames, valid, old_reference, old_mad, roi_mask):
+        counts = valid.sum(axis=0).astype(np.uint16)
+        enough = counts >= REFRESH_MIN_VALID_OBSERVATIONS
+
+        values = np.where(valid, frames.astype(np.uint16), 256).astype(np.uint16)
+        values.sort(axis=0)
+        lo_idx = np.maximum((counts.astype(np.int32) - 1) // 2, 0)
+        hi_idx = np.maximum(counts.astype(np.int32) // 2, 0)
+        lo = np.take_along_axis(values, lo_idx[None, :, :], axis=0)[0]
+        hi = np.take_along_axis(values, hi_idx[None, :, :], axis=0)[0]
+        median = (
+            (lo.astype(np.uint32) + hi.astype(np.uint32)) // 2
+        ).clip(0, 255).astype(np.uint8)
+
+        deviations = np.abs(
+            frames.astype(np.int16)
+            - median.astype(np.int16)[None, :, :]
+        ).astype(np.uint16)
+        deviations[~valid] = 65535
+        deviations.sort(axis=0)
+        mad_lo = np.take_along_axis(
+            deviations, lo_idx[None, :, :], axis=0
+        )[0]
+        mad_hi = np.take_along_axis(
+            deviations, hi_idx[None, :, :], axis=0
+        )[0]
+        mad = (
+            (mad_lo.astype(np.uint32) + mad_hi.astype(np.uint32)) // 2
+        ).clip(0, 255).astype(np.uint8)
+
+        if old_reference is not None:
+            candidate = old_reference.copy()
+            candidate_mad = (
+                old_mad.copy()
+                if old_mad is not None
+                else np.zeros_like(candidate)
+            )
+        else:
+            candidate = np.zeros(frames.shape[1:], dtype=np.uint8)
+            candidate_mad = np.zeros_like(candidate)
+
+        update = enough & (roi_mask > 0)
+        candidate[update] = median[update]
+        candidate_mad[update] = mad[update]
+        candidate[roi_mask == 0] = 0
+        candidate_mad[roi_mask == 0] = 0
+        return candidate, candidate_mad, counts, update
+
+    @staticmethod
+    def _cleanup_obsolete_files():
+        """Remove superseded full-frame references and old on-disk sample sessions."""
+        if REFERENCE_PATH.exists():
+            try:
+                REFERENCE_PATH.unlink()
+                print(f"[BG] Removed obsolete full-frame reference: {REFERENCE_PATH}")
+            except OSError as exc:
+                print(f"[BG] Could not remove {REFERENCE_PATH}: {exc}")
+
+        if LEGACY_REFERENCES_DIR.exists():
+            for path in LEGACY_REFERENCES_DIR.glob("reference_*.png"):
+                try:
+                    path.unlink()
+                    print(f"[BG] Removed obsolete reference image: {path}")
+                except OSError as exc:
+                    print(f"[BG] Could not remove {path}: {exc}")
+
+        if SAMPLE_ROOT.exists():
+            for child in SAMPLE_ROOT.iterdir():
+                if child.is_dir():
+                    shutil.rmtree(child, ignore_errors=True)
+
+        if ROAD_REFERENCES_DIR.exists():
+            for pattern in ("*.backup_*.npz", "*.tmp.npz", ".refresh_*.npz"):
+                for path in ROAD_REFERENCES_DIR.glob(pattern):
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
+
+    def _reconstruct_and_commit(
+        self, snapshots, base, master_frames, base_master, sentinel_mask,
+        sample_count, reason, selected_roads, update_master,
+    ):
+        staged = []
+        candidates = {}
+        summary = {
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+            "method": "rolling_foreground_filtered_temporal_median",
+            "reason": reason,
+            "samples": sample_count,
+            "target_roads": list(selected_roads),
+            "roads": {},
+        }
+
+        try:
+            ROAD_REFERENCES_DIR.mkdir(parents=True, exist_ok=True)
+
+            for name in selected_roads:
+                frames, valid = snapshots[name]
+                mask = self.roi_geometry[name]["mask"]
+                old = base.get(name)
+                old_ref = old["reference"] if old is not None else None
+                old_mad = old["mad"] if old is not None else None
+
+                candidate, candidate_mad, counts, update = self._masked_median_and_mad(
+                    frames, valid, old_ref, old_mad, mask
+                )
+
+                road_pixels = mask > 0
+                road_area = int(np.count_nonzero(road_pixels))
+                coverage_pct = (
+                    100.0 * np.count_nonzero(update & road_pixels) / road_area
+                    if road_area else 0.0
+                )
+
+                if np.any(update & road_pixels):
+                    updated_mad = candidate_mad[update & road_pixels]
+                    median_mad = float(np.median(updated_mad))
+                    p90_mad = float(np.percentile(updated_mad, 90))
+                else:
+                    median_mad = 255.0
+                    p90_mad = 255.0
+
+                if coverage_pct < REFRESH_MIN_COVERAGE_PERCENT:
+                    raise RuntimeError(
+                        f"{name}: only {coverage_pct:.1f}% of road pixels had "
+                        f"{REFRESH_MIN_VALID_OBSERVATIONS}+ background observations; "
+                        "keeping the old reference."
+                    )
+
+                if p90_mad > REFRESH_MAX_P90_MAD:
+                    raise RuntimeError(
+                        f"{name}: candidate p90 MAD={p90_mad:.1f} is too unstable; "
+                        "keeping the old reference."
+                    )
+
+                x, y, w, h = self.roi_geometry[name]["bbox"]
+                output_path = ROAD_REFERENCES_DIR / f"{name}.npz"
+                temp_path = ROAD_REFERENCES_DIR / f".refresh_{name}_{time.time_ns()}.npz"
+
+                np.savez_compressed(
+                    temp_path,
+                    reference=candidate,
+                    mad=candidate_mad,
+                    bbox=np.asarray([x, y, w, h], dtype=np.int32),
+                    sample_count=np.asarray(sample_count, dtype=np.int32),
+                    source=np.asarray("rolling_auto"),
+                    updated_at=np.asarray(summary["updated_at"]),
+                    valid_coverage_percent=np.asarray(coverage_pct, dtype=np.float32),
+                )
+
+                with np.load(temp_path, allow_pickle=False) as check:
+                    if check["reference"].shape != candidate.shape:
+                        raise RuntimeError(f"Staged reference validation failed for {name}")
+                    if tuple(check["bbox"].tolist()) != tuple(self.roi_geometry[name]["bbox"]):
+                        raise RuntimeError(f"Staged ROI metadata validation failed for {name}")
+
+                staged.append((temp_path, output_path))
+                candidates[name] = {
+                    "reference": candidate,
+                    "mad": candidate_mad,
+                    "sample_count": sample_count,
+                    "source": "rolling_auto",
+                }
+                summary["roads"][name] = {
+                    "samples": sample_count,
+                    "valid_coverage_percent": round(coverage_pct, 2),
+                    "median_mad": round(median_mad, 2),
+                    "p90_mad": round(p90_mad, 2),
+                    "updated_pixels": int(np.count_nonzero(update & road_pixels)),
+                    "reference_file": output_path.name,
+                }
+
+            master_candidate = None
+            if update_master:
+                if master_frames is None or sentinel_mask is None:
+                    raise RuntimeError("Full refresh is missing master-reference samples")
+
+                master_median = np.median(master_frames, axis=0).astype(np.uint8)
+                master_deviation = np.abs(
+                    master_frames.astype(np.int16)
+                    - master_median.astype(np.int16)[None, :, :]
+                )
+                master_mad = np.median(master_deviation, axis=0).astype(np.uint8)
+
+                master_candidate = (
+                    base_master.copy()
+                    if base_master is not None
+                    else master_median.copy()
+                )
+
+                sentinel_bool = sentinel_mask > 0
+                master_update = sentinel_bool & (master_mad <= MASTER_MAX_PIXEL_MAD)
+                sentinel_area = int(np.count_nonzero(sentinel_bool))
+                master_coverage = (
+                    100.0 * np.count_nonzero(master_update) / sentinel_area
+                    if sentinel_area else 0.0
+                )
+                if master_coverage < MASTER_MIN_SENTINEL_COVERAGE_PERCENT:
+                    raise RuntimeError(
+                        f"Master reference has only {master_coverage:.1f}% stable "
+                        "unmasked coverage; keeping all old references."
+                    )
+
+                master_candidate[master_update] = master_median[master_update]
+                master_temp = MASTER_REFERENCE_PATH.with_name(
+                    f".master_refresh_{time.time_ns()}.tmp.npz"
+                )
+                np.savez_compressed(
+                    master_temp,
+                    reference=master_candidate,
+                    sentinel_mask=sentinel_mask.astype(np.uint8),
+                    mad=master_mad,
+                    sample_count=np.asarray(sample_count, dtype=np.int32),
+                    updated_at=np.asarray(summary["updated_at"]),
+                    sentinel_coverage_percent=np.asarray(master_coverage, dtype=np.float32),
+                )
+                with np.load(master_temp, allow_pickle=False) as check:
+                    if check["reference"].shape != (HEIGHT, WIDTH):
+                        raise RuntimeError("Staged master reference has an invalid shape")
+                staged.append((master_temp, MASTER_REFERENCE_PATH))
+                summary["master_reference"] = {
+                    "file": MASTER_REFERENCE_PATH.name,
+                    "sentinel_coverage_percent": round(master_coverage, 2),
+                    "p90_mad": float(np.percentile(master_mad[sentinel_bool], 90)),
+                }
+
+            # For a road-only refresh, staged contains exactly one NPZ file.
+            # The other three road references and master reference are untouched.
+            for temp_path, output_path in staged:
+                os.replace(temp_path, output_path)
+
+            summary_path = ROAD_REFERENCES_DIR / "reconstruction_summary.json"
+            summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
+            if update_master and set(selected_roads) == set(ROAD_NAMES):
+                self._cleanup_obsolete_files()
+
+            self.result_queue.put({
+                "ok": True,
+                "references": candidates,
+                "summary": summary,
+                "master_reference": master_candidate,
+                "updated_roads": list(selected_roads),
+                "updated_master": update_master,
+            })
+            print(
+                f"[BG] Successfully refreshed {', '.join(selected_roads)}"
+                + (" and master reference." if update_master else "; all other references untouched.")
+            )
+
+        except Exception as exc:
+            for temp_path, _ in staged:
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self.result_queue.put({
+                "ok": False,
+                "error": str(exc),
+                "reason": reason,
+                "updated_roads": list(selected_roads),
+            })
+            print(f"[BG] Reference refresh rejected: {exc}")
+
+    def poll_result(self, references):
+        try:
+            result = self.result_queue.get_nowait()
+        except queue.Empty:
+            return references
+
+        self.busy = False
+        self.worker = None
+        self.last_completed_roads = []
+        self.last_failed_roads = []
+        now = time.monotonic()
+
+        if result.get("ok"):
+            updated_roads = list(result.get("updated_roads", []))
+            committed_references = {}
+            try:
+                # Read the exact NPZ files that were atomically committed. The
+                # runtime now uses the on-disk artifact, not merely the worker's
+                # candidate array. Verify the saved data matches the candidate.
+                for road in updated_roads:
+                    path = ROAD_REFERENCES_DIR / f"{road}.npz"
+                    if not path.exists():
+                        raise FileNotFoundError(f"Committed reference is missing: {path}")
+
+                    with np.load(path, allow_pickle=False) as data:
+                        disk_reference = data["reference"].astype(np.uint8, copy=True)
+                        disk_mad = data["mad"].astype(np.uint8, copy=True)
+                        disk_bbox = tuple(int(v) for v in data["bbox"].tolist())
+                        disk_samples = int(data["sample_count"].item())
+
+                    expected_bbox = self.roi_geometry[road]["bbox"]
+                    if disk_bbox != expected_bbox:
+                        raise RuntimeError(
+                            f"{road}: committed bbox {disk_bbox} != active ROI {expected_bbox}"
+                        )
+                    expected = result["references"][road]["reference"]
+                    if disk_reference.shape != expected.shape or not np.array_equal(disk_reference, expected):
+                        raise RuntimeError(
+                            f"{road}: committed file does not match the newly baked reference"
+                        )
+                    if disk_mad.shape != disk_reference.shape:
+                        raise RuntimeError(f"{road}: committed MAD map has an invalid shape")
+
+                    digest = hashlib.sha1(disk_reference.tobytes()).hexdigest()[:12]
+                    committed_references[road] = {
+                        "reference": disk_reference,
+                        "mad": disk_mad,
+                        "sample_count": disk_samples,
+                        "source": "rolling_auto",
+                        "reference_id": digest,
+                    }
+
+                # This is the live object passed to process_road_rois() on every
+                # following frame. Merge only the roads that were rebuilt.
+                references.update(committed_references)
+
+                if self.master_sentinel is not None and result.get("master_reference") is not None:
+                    self.master_sentinel.install_reference(result["master_reference"])
+
+                self.last_completed_roads = updated_roads
+                self.status = f"ACTIVE ROI REFERENCE INSTALLED: {', '.join(updated_roads)}"
+                self.last_refresh_time = now
+                if result.get("updated_master"):
+                    self.next_auto_refresh = now + AUTO_REFRESH_INTERVAL_SECONDS
+
+                for road in updated_roads:
+                    info = committed_references[road]
+                    print(
+                        f"[BG] ACTIVE reference installed: {road} | "
+                        f"id={info['reference_id']} | samples={info['sample_count']} | "
+                        f"file={ROAD_REFERENCES_DIR / (road + '.npz')}"
+                    )
+
+            except Exception as exc:
+                self.last_failed_roads = updated_roads
+                self.status = f"Refresh saved but active install failed: {exc}"
+                self.next_auto_refresh = now + AUTO_REFRESH_RETRY_SECONDS
+                print(f"[BG] ERROR installing committed reference into live pipeline: {exc}")
+                print("[BG] Previous in-memory references remain active; check the reference directory and ROI calibration.")
+
+        else:
+            self.last_failed_roads = list(result.get("updated_roads", []))
+            self.status = f"Refresh rejected: {result.get('error', 'unknown error')}"
+            self.next_auto_refresh = now + AUTO_REFRESH_RETRY_SECONDS
+            if (
+                self.master_sentinel is not None
+                and result.get("reason") == "emergency_illumination_change"
+            ):
+                self.master_sentinel.refresh_failed()
+            print(f"[BG] Reference refresh rejected: {result.get('error', 'unknown error')}")
+            print("[BG] Existing active references remain in use.")
+
+        return references
+
+    def maybe_start_automatic(self, references):
+        if not AUTO_REFRESH_ENABLED or self.active or self.busy:
+            return
+        now = time.monotonic()
+        if now >= self.next_auto_refresh:
+            self.start(references, reason="automatic")
+
+    def toggle_manual(self, references):
+        if self.busy:
+            self.status = "BG refresh is reconstructing; please wait"
+            print("[BG] Reconstruction is in progress; manual start ignored.")
+        elif self.active:
+            self.stop_early()
+        else:
+            self.start(references, reason="manual")
+
+
+def create_video_writer():
+    writer = cv2.VideoWriter(
+        str(VIDEO_PATH),
+        cv2.VideoWriter_fourcc(*"mp4v"),
+        DISPLAY_FPS,
+        (WIDTH, HEIGHT),
+        True,
+    )
+    if not writer.isOpened():
+        writer.release()
+        raise RuntimeError("Could not open annotated video writer")
+    return writer
+
+
+def draw_signal_overlay(display, signal_state, road_results):
+    if display is None:
+        raise ValueError("draw_signal_overlay received display=None")
+    if signal_state is None:
+        cv2.putText(display, "SIGNALS: REFERENCE NOT READY", (10, 85),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 2)
+        return display
+
+    phase = signal_state.get("phase", "ALL_RED")
+    green_road = signal_state.get("green_road")
+    yellow_road = signal_state.get("yellow_road")
+    pending_road = signal_state.get("pending_road")
+
+    green = (0, 220, 0)
+    yellow = (0, 220, 255)
+    red = (0, 0, 255)
+    white = (255, 255, 255)
+
+    cv2.rectangle(display, (5, 75), (WIDTH - 5, 125), (25, 25, 25), -1)
+    if phase == "GREEN":
+        status, status_colour = f"GREEN: {green_road}", green
+    elif phase == "YELLOW":
+        status, status_colour = f"YELLOW: {yellow_road}", yellow
+    else:
+        status, status_colour = "ALL RED - CLEARANCE", red
+
+    cv2.putText(display, status, (15, 96), cv2.FONT_HERSHEY_SIMPLEX, 0.55, status_colour, 2)
+    cv2.putText(display, f"Next: {pending_road or 'Selecting'}", (15, 116),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.42, white, 1)
+
+    for road in ROAD_NAMES:
+        x, y = LABEL_POSITIONS[road]
+        if road == green_road and phase == "GREEN":
+            colour, state_text = green, "GREEN"
+        elif road == yellow_road and phase == "YELLOW":
+            colour, state_text = yellow, "YELLOW"
+        else:
+            colour, state_text = red, "RED"
+        occupancy = road_results.get(road, {}).get("occupancy_percent", 0.0)
+        cv2.circle(display, (x + 5, y - 5), 7, colour, -1)
+        cv2.putText(display, f"{road}: {occupancy:.1f}% {state_text}",
+                    (x + 17, y), cv2.FONT_HERSHEY_SIMPLEX, 0.42, colour, 2)
+    return display
+
+
+def main():
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    polygons = load_road_polygons()
+    roi_geometry = create_roi_geometry(polygons)
+    references = load_road_references(roi_geometry)
+
+    controller = TrafficSignalController()
+    camera = Picamera2()
+    camera_started = False
+    writer = None
+    master_sentinel = MasterIlluminationSentinel(roi_geometry)
+    refresher = RollingBackgroundRefresher(roi_geometry, master_sentinel)
+    density_stability = RoadDensityStabilityMonitor(ROAD_NAMES)
+    latest_densities = {}
+    emergency_waiting_for_worker = False
+
+    frame_number = 0
+    start_time = time.perf_counter()
+    fps_start = start_time
+    fps_frames = 0
+    measured_fps = 0.0
+    processing_ms = 0.0
+    cleaned = np.zeros((HEIGHT, WIDTH), dtype=np.uint8)
+
+    try:
+        config = camera.create_preview_configuration(
+            main={"size": (WIDTH, HEIGHT), "format": CAMERA_FORMAT}
+        )
+        camera.configure(config)
+        camera.start()
+        camera_started = True
+        time.sleep(1)
+        master_sentinel.initialize(camera)
+
+        # Start in an all-red state until the controller has valid ROI references
+        # and has computed its first density-based decision.
+        try:
+            send_signal_state_to_esp32(
+                {"phase": "ALL_RED", "green_road": None},
+                force=True,
+            )
+        except Exception as exc:
+            print(f"Could not request startup all-red state: {exc}")
+
+        # If any reference is absent, start learning almost immediately.
+        # Otherwise allow a short warm-up, then periodically refresh.
+        if len(references) < len(ROAD_NAMES):
+            refresher.next_auto_refresh = time.monotonic() + 3.0
+        else:
+            refresher.next_auto_refresh = (
+                time.monotonic() + AUTO_REFRESH_INITIAL_DELAY_SECONDS
+            )
+
+        cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
+        print("\nROI-based traffic monitoring with rolling background refresh")
+        print("Controls: B=start/stop manual refresh | Q=quit")
+        print("Master illumination sentinel monitors all pixels outside the four road ROIs.")
+        print("Persistent broad change triggers emergency re-baking; old references remain active until validation.")
+        print(
+            f"Automatic refresh: {'ON' if AUTO_REFRESH_ENABLED else 'OFF'} | "
+            f"interval={AUTO_REFRESH_INTERVAL_SECONDS / 60:.1f} min | "
+            f"samples={REFRESH_SAMPLE_COUNT}"
+        )
+        print(
+            "The reduced traffic-light illumination is treated as negligible; "
+            "no signal-state-specific references are used."
+        )
+        print(
+            f"Road stability trigger: {ROAD_DENSITY_STABLE_SECONDS:.0f}s without "
+            f"a density change >= {ROAD_DENSITY_CHANGE_EPSILON_PP:.2f} percentage points; "
+            f"per-road cooldown={ROAD_STABILITY_REFRESH_COOLDOWN_SECONDS / 60:.1f} min."
+        )
+        print(f"Loaded ROI references: {len(references)}/{len(ROAD_NAMES)}")
+        print(f"Reference directory: {ROAD_REFERENCES_DIR.resolve()}")
+        print("Samples are held in RAM; the exact committed NPZ is reloaded and verified before becoming active.")
+        print("A successful stable-density bake will not repeat until that road's occupancy changes meaningfully.")
+
+        with LOG_PATH.open("w", newline="") as logfile:
+            log = csv.writer(logfile)
+            log.writerow([
+                "timestamp", "frame",
+                "approach_1_occupancy_percent",
+                "approach_2_occupancy_percent",
+                "approach_3_occupancy_percent",
+                "approach_4_occupancy_percent",
+                "fps", "processing_ms",
+            ])
+
+            while True:
+                frame_start = time.perf_counter()
+                frame = camera_frame(camera)
+                gray = preprocess(frame)
+                frame_number += 1
+                fps_frames += 1
+
+                # Pick up completed background reconstruction without blocking.
+                references = refresher.poll_result(references)
+                if refresher.last_completed_roads:
+                    for completed_road in refresher.last_completed_roads:
+                        density_stability.mark_refresh_completed(
+                            completed_road,
+                            latest_densities.get(completed_road),
+                        )
+                    refresher.last_completed_roads.clear()
+
+                if refresher.last_failed_roads:
+                    for failed_road in refresher.last_failed_roads:
+                        density_stability.mark_refresh_failed(
+                            failed_road,
+                            latest_densities.get(failed_road),
+                        )
+                    refresher.last_failed_roads.clear()
+
+                # Monitor non-road pixels against the full-frame master reference.
+                # A persistent broad change requests an emergency ROI re-bake.
+                sentinel_metrics = master_sentinel.evaluate(gray)
+                if master_sentinel.pending and refresher.busy:
+                    # The worker has already frozen its sample window. Let it
+                    # finish, then run a clean emergency collection under the
+                    # new lighting so pre-change and post-change frames are not mixed.
+                    emergency_waiting_for_worker = True
+
+                if (
+                    master_sentinel.pending
+                    and not refresher.busy
+                ) or (
+                    emergency_waiting_for_worker
+                    and not refresher.busy
+                ):
+                    started = refresher.start(
+                        references,
+                        reason="emergency_illumination_change",
+                        restart=refresher.active,
+                    )
+                    if started:
+                        emergency_waiting_for_worker = False
+                        master_sentinel.mark_triggered()
+                        print(
+                            "[LIGHT] Emergency refresh triggered by master sentinel: "
+                            f"shift={sentinel_metrics.get('median_shift', 0.0):.1f}, "
+                            f"changed={sentinel_metrics.get('changed_ratio', 0.0) * 100:.1f}%, "
+                            f"tiles={sentinel_metrics.get('changed_tile_ratio', 0.0) * 100:.1f}%"
+                        )
+                else:
+                    # Start periodic collection automatically when due.
+                    refresher.maybe_start_automatic(references)
+
+                # Capture a small ROI-only sample set at a low rate. Foreground
+                # pixels are excluded against the current reference snapshot.
+                refresher.maybe_capture(gray)
+
+                road_results = {}
+                signal_state = None
+                cleaned = np.zeros((HEIGHT, WIDTH), dtype=np.uint8)
+
+                if len(references) == len(ROAD_NAMES):
+                    road_results, cleaned = process_road_rois(
+                        gray, roi_geometry, references
+                    )
+                    densities = {
+                        road: road_results[road]["occupancy_percent"]
+                        for road in ROADS
+                    }
+                    signal_state = controller.update(densities)
+                    send_signal_state_to_esp32(
+                        signal_state
+                    )
+                    latest_densities = densities.copy()
+
+                    # New trigger: if a road's occupancy stays within the
+                    # configured deadband for 30 seconds, refresh ONLY that
+                    # road. The master reference and other three road NPZs
+                    # are not touched. Global periodic/emergency refreshes
+                    # take priority over this road-local trigger.
+                    if not refresher.active and not refresher.busy:
+                        stable_road = density_stability.observe(
+                            densities,
+                            blocked_roads=(),
+                        )
+                        if stable_road is not None:
+                            started = refresher.start(
+                                references,
+                                reason=f"density_stable_30s:{stable_road}",
+                                roads_to_refresh=(stable_road,),
+                                update_master=False,
+                            )
+                            if started:
+                                density_stability.mark_refresh_started(
+                                    stable_road,
+                                    densities.get(stable_road),
+                                )
+                                print(
+                                    f"[BG] Road-specific refresh triggered: {stable_road} "
+                                    f"(density stable for at least "
+                                    f"{ROAD_DENSITY_STABLE_SECONDS:.0f}s)."
+                                )
+
+                display = frame.copy()
+
+                if road_results:
+                    changed = cleaned > 0
+                    if np.any(changed):
+                        red_overlay = display.copy()
+                        red_overlay[changed] = (0, 0, 255)
+                        display = cv2.addWeighted(
+                            display, 0.55, red_overlay, 0.45, 0
+                        )
+
+                    for name, item in roi_geometry.items():
+                        cv2.polylines(
+                            display, [item["polygon"]], True,
+                            (255, 200, 0), 1
+                        )
+
+                    display = draw_signal_overlay(
+                        display, signal_state, road_results
+                    )
+                else:
+                    cv2.putText(
+                        display,
+                        "NO ROI REFERENCES - BACKGROUND LEARNING STARTING",
+                        (10, 35), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.42, (0, 255, 255), 1
+                    )
+
+                processing_ms = (
+                    time.perf_counter() - frame_start
+                ) * 1000.0
+
+                status = (
+                    f"FPS: {measured_fps:.1f} | "
+                    f"Process: {processing_ms:.1f} ms | "
+                    f"Frame: {frame_number}"
+                )
+                cv2.putText(
+                    display, status, (10, 60),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.48,
+                    (0, 255, 255), 1
+                )
+
+                # Show learning/reconstruction state near bottom of preview.
+                bg_status = refresher.status[:54]
+                light_status = master_sentinel.last_metrics.get("status", "lighting stable")
+                status_line = f"{bg_status} | LIGHT: {light_status}"[:105]
+                cv2.putText(
+                    display,
+                    status_line,
+                    (10, HEIGHT - 8),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.34,
+                    (0, 255, 255),
+                    1,
+                )
+
+                if ENABLE_VIDEO_RECORDING:
+                    if writer is None:
+                        writer = create_video_writer()
+                    writer.write(np.ascontiguousarray(display))
+
+                cv2.imshow(WINDOW_NAME, display)
+
+                if frame_number % MASK_SAVE_INTERVAL == 0:
+                    cv2.imwrite(str(MASK_PATH), cleaned)
+
+                if road_results:
+                    timestamp = datetime.now().isoformat(
+                        timespec="milliseconds"
+                    )
+                    log.writerow([
+                        timestamp,
+                        frame_number,
+                        round(road_results["approach_1"]["occupancy_percent"], 2),
+                        round(road_results["approach_2"]["occupancy_percent"], 2),
+                        round(road_results["approach_3"]["occupancy_percent"], 2),
+                        round(road_results["approach_4"]["occupancy_percent"], 2),
+                        round(measured_fps, 2),
+                        round(processing_ms, 2),
+                    ])
+
+                    if frame_number % LOG_INTERVAL == 0:
+                        logfile.flush()
+                        scores = " | ".join(
+                            f"{name}={road_results[name]['occupancy_percent']:.1f}%"
+                            for name in ROAD_NAMES
+                        )
+                        print(
+                            f"{timestamp} | {scores} | "
+                            f"FPS={measured_fps:.1f} | "
+                            f"Processing={processing_ms:.1f} ms | "
+                            f"BG={refresher.status} | "
+                            f"LIGHT_SHIFT={master_sentinel.last_metrics.get('median_shift', 0.0):.1f} | "
+                            f"LIGHT_CHANGED={master_sentinel.last_metrics.get('changed_ratio', 0.0) * 100:.1f}%"
+                        )
+
+                key = cv2.waitKey(1) & 0xFF
+
+                # End-to-end FPS includes rendering and GUI wait.
+                fps_elapsed = time.perf_counter() - fps_start
+                if fps_elapsed >= 1.0:
+                    measured_fps = fps_frames / fps_elapsed
+                    fps_frames = 0
+                    fps_start = time.perf_counter()
+
+                if key in (ord("b"), ord("B")):
+                    refresher.toggle_manual(references)
+                elif key in (ord("q"), ord("Q"), 27):
+                    break
+
+    except KeyboardInterrupt:
+        print("\nStopped by keyboard.")
+    finally:
+        if refresher.active:
+            refresher.stop_early()
+        if refresher.busy and refresher.worker is not None:
+            print("Waiting for background reference writer to finish...")
+            refresher.worker.join(timeout=10.0)
+        try:
+            send_signal_state_to_esp32(
+                {"phase": "ALL_RED", "green_road": None},
+                force=True
+            )
+        except Exception as exc:
+            print(f"Could not request final all-red state: {exc}")
+
+        cv2.imwrite(str(MASK_PATH), cleaned)
+        if camera_started:
+            camera.stop()
+            camera.close()
+        if writer is not None:
+            writer.release()
+        cv2.destroyAllWindows()
+
+        print("\nProcessing stopped.")
+        print(f"Runtime: {time.perf_counter() - start_time:.1f} seconds")
+        print(f"Occupancy log: {LOG_PATH.resolve()}")
+        print(f"Latest difference mask: {MASK_PATH.resolve()}")
+        if ENABLE_VIDEO_RECORDING:
+            print(f"Annotated video: {VIDEO_PATH.resolve()}")
+        print(f"Road ROI references: {ROAD_REFERENCES_DIR.resolve()}")
+        print(f"Master illumination reference: {MASTER_REFERENCE_PATH.resolve()}")
+
+
+if __name__ == "__main__":
+    main()
