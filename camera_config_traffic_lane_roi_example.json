@@ -1,0 +1,13 @@
+{
+  "traffic_lane_roi": {
+    "enabled": true,
+    "divider_gap_fraction": 0.03,
+    "inbound_side_by_road": {
+      "approach_1": "left",
+      "approach_2": "left",
+      "approach_3": "left",
+      "approach_4": "left"
+    },
+    "side_reference": "left/right from the perspective of a driver travelling toward the central junction"
+  }
+}
