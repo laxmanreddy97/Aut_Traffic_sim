@@ -14,7 +14,7 @@
 
 <br/>
 
-![Adaptive Traffic Signal Simulation](docs/images/traffic-simulation.gif)
+![Adaptive Traffic Signal Simulation](traffic-simulation.gif)
 
 </div>
 
