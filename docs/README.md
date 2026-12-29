@@ -14,7 +14,7 @@
 
 <br/>
 
-![Adaptive Traffic Signal Simulation](intelligent_traffic_simulation.gif)
+<img  src="intelligent_traffic_simulation.gif" alt="Adaptive Traffic Signal Simulation" width="100%" />
 
 </div>
 
